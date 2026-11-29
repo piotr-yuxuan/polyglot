@@ -57457,6 +57457,18 @@ impl Parser {
                 }
                 self.skip();
             }
+            // A statement must follow the closed condition: where the tokens end within the
+            // condition or right after it, an error at the IF, not a read past the tokens
+            if self.current + 1 >= self.tokens.len() {
+                let span = self.tokens[cond_start - 1].span;
+                return Err(Error::parse(
+                    "Expected a statement after IF's condition",
+                    span.line,
+                    span.column,
+                    span.start,
+                    span.end,
+                ));
+            }
             // Extract condition text from source (inside outer parens)
             let cond_text = if self.source.is_some() {
                 let inner_start = self.tokens[cond_start + 1].span.start;
@@ -70561,6 +70573,20 @@ OPTIONS (
             DialectType::PostgreSQL,
         );
         assert!(elsewhere.is_err());
+    }
+
+    #[test]
+    fn test_tsql_if_whose_tokens_end_at_its_condition() {
+        use crate::{parse, DialectType};
+        // T-SQL's IF takes a condition, then a statement: none follows here.
+        for sql in ["IF (1 = 1)", "IF (@a = 1)", "IF (1 = 1", "IF ("] {
+            match parse(sql, DialectType::TSQL) {
+                Err(Error::Parse { start, .. }) => assert_eq!(start, 0, "{sql}"),
+                other => panic!("{sql}: {other:?}"),
+            }
+        }
+        let result = parse("IF (1 = 1) SELECT 1", DialectType::TSQL).unwrap();
+        assert!(matches!(result[0], Expression::Command(_)));
     }
 
     #[test]

@@ -12728,6 +12728,9 @@ impl Parser {
             // OVERWRITE can be followed by INTO (Snowflake) or TABLE (Hive/Spark)
             self.match_token(TokenType::Into);
             self.match_token(TokenType::Table);
+        } else if self.config.dialect == Some(crate::dialects::DialectType::TSQL) {
+            // TSQL: INTO is optional, as in `INSERT [ INTO ] <object>`
+            self.match_token(TokenType::Into);
         } else {
             self.expect(TokenType::Into)?;
             // Optional TABLE keyword after INTO
@@ -70535,6 +70538,29 @@ OPTIONS (
         if let Expression::AlterTable(at) = &result[0] {
             assert!(matches!(at.actions[0], AlterTableAction::DropColumn { .. }));
         }
+    }
+
+    #[test]
+    fn test_tsql_insert_without_into() {
+        use crate::{parse, DialectType};
+        // SQL Server's INSERT: `INSERT [ INTO ] <object>`, INTO optional.
+        for sql in [
+            "INSERT t (k, a) SELECT k, x FROM u",
+            "INSERT INTO t (k, a) SELECT k, x FROM u",
+        ] {
+            let result = parse(sql, DialectType::TSQL).unwrap_or_else(|e| panic!("{sql}: {e}"));
+            let Expression::Insert(insert) = &result[0] else {
+                panic!("not an INSERT: {sql}")
+            };
+            assert_eq!(insert.table.name.name, "t", "{sql}");
+            assert_eq!(insert.columns.len(), 2, "{sql}");
+            assert!(insert.query.is_some(), "{sql}");
+        }
+        let elsewhere = parse(
+            "INSERT t (k, a) SELECT k, x FROM u",
+            DialectType::PostgreSQL,
+        );
+        assert!(elsewhere.is_err());
     }
 
     #[test]

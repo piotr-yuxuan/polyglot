@@ -1266,6 +1266,11 @@ fn add_pivot_inner_scope(source: &Expression, scope: &mut Scope) {
             scope.derived_table_scopes.push(derived_scope);
         }
         Expression::Paren(paren) => add_pivot_inner_scope(&paren.this, scope),
+        // A chain of pivots and unpivots reads what its first one reads.
+        Expression::Pivot(pivot) => add_pivot_inner_scope(&pivot.this, scope),
+        Expression::Unpivot(unpivot) => add_pivot_inner_scope(&unpivot.this, scope),
+        // A pivot over a join reads the join's relations, as a join group of the FROM does.
+        Expression::JoinedTable(joined) => add_join_group_to_scope(joined, scope, &mut HashSet::new()),
         _ => {}
     }
 }

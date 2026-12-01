@@ -143,14 +143,15 @@ pub(crate) fn selected_reference_scope(scope: &Scope) -> Scope {
 /// Read-only consumers share source ASTs with their scope. Only validation,
 /// which binds aliases in its copy, needs the owned view above.
 pub(crate) fn selected_reference_sources(scope: &Scope) -> HashMap<String, &SourceInfo> {
-    let aliases: HashSet<_> = walk_in_scope(scope_query(&scope.expression), false)
-        .filter_map(|node| match node {
-            Expression::Table(table) => {
-                Some(table.alias.as_ref().unwrap_or(&table.name).name.as_str())
-            }
-            _ => None,
-        })
-        .collect();
+    // A table that a pivot or an unpivot reads is no source of the query around it.
+    let aliases: HashSet<_> = walk_in_scope_pruned(scope_query(&scope.expression), false, |node| {
+        matches!(node, Expression::Pivot(_) | Expression::Unpivot(_))
+    })
+    .filter_map(|node| match node {
+        Expression::Table(table) => Some(table.alias.as_ref().unwrap_or(&table.name).name.as_str()),
+        _ => None,
+    })
+    .collect();
     scope
         .sources
         .iter()

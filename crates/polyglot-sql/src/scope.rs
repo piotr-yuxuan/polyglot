@@ -88,6 +88,36 @@ pub(crate) fn expression_source_identifier(expression: &Expression) -> Option<&I
     }
 }
 
+/// The identifiers by which a select's FROM and joins declare its sources, each with its
+/// quoting; none for another query.
+fn declared_identifiers(scope: &Scope) -> impl Iterator<Item = &Identifier> {
+    let select = match scope_query(&scope.expression) {
+        Expression::Select(select) => Some(select),
+        _ => None,
+    };
+    select.into_iter().flat_map(|select| {
+        select
+            .from
+            .iter()
+            .flat_map(|from| &from.expressions)
+            .chain(select.joins.iter().map(|join| &join.this))
+            .filter_map(expression_source_identifier)
+    })
+}
+
+/// The identifier that declares the source `name` of `scope`, with its quoting, so that a
+/// qualifier written from that name resolves to it under the dialect's case rules, as
+/// [`qualified_source_name`] resolves one; unquoted where no FROM or join item declares it.
+pub(crate) fn source_identifier(scope: &Scope, name: &str) -> Identifier {
+    let quoted = declared_identifiers(scope)
+        .find(|identifier| identifier.name == name)
+        .is_some_and(|identifier| identifier.quoted);
+    Identifier {
+        quoted,
+        ..Identifier::new(name)
+    }
+}
+
 /// Resolve a written qualifier against the identifiers declared by FROM/JOIN.
 pub(crate) fn qualified_source_name<'a>(
     scope: &'a Scope,
@@ -99,26 +129,18 @@ pub(crate) fn qualified_source_name<'a>(
     };
     let strategy = get_normalization_strategy(dialect);
     let key = normalize_identifier(qualifier.clone(), strategy).name;
-    if let Expression::Select(select) = scope_query(&scope.expression) {
-        let mut exact_name_declared = false;
-        for binding in select
-            .from
-            .iter()
-            .flat_map(|from| &from.expressions)
-            .chain(select.joins.iter().map(|join| &join.this))
-            .filter_map(expression_source_identifier)
-        {
-            exact_name_declared |= binding.name == qualifier.name;
-            if normalize_identifier(binding.clone(), strategy).name == key {
-                return scope
-                    .sources
-                    .get_key_value(&binding.name)
-                    .map(|(name, _)| name.as_str());
-            }
+    let mut exact_name_declared = false;
+    for binding in declared_identifiers(scope) {
+        exact_name_declared |= binding.name == qualifier.name;
+        if normalize_identifier(binding.clone(), strategy).name == key {
+            return scope
+                .sources
+                .get_key_value(&binding.name)
+                .map(|(name, _)| name.as_str());
         }
-        if exact_name_declared {
-            return None;
-        }
+    }
+    if exact_name_declared {
+        return None;
     }
     // Virtual sources may have no corresponding relation identifier.
     scope
@@ -1271,7 +1293,9 @@ fn add_pivot_inner_scope(source: &Expression, scope: &mut Scope) {
         Expression::Pivot(pivot) => add_pivot_inner_scope(&pivot.this, scope),
         Expression::Unpivot(unpivot) => add_pivot_inner_scope(&unpivot.this, scope),
         // A pivot over a join reads the join's relations, as a join group of the FROM does.
-        Expression::JoinedTable(joined) => add_join_group_to_scope(joined, scope, &mut HashSet::new()),
+        Expression::JoinedTable(joined) => {
+            add_join_group_to_scope(joined, scope, &mut HashSet::new())
+        }
         _ => {}
     }
 }

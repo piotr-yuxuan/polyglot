@@ -94,7 +94,9 @@ impl<'a> Resolver<'a> {
         })
     }
 
-    pub(crate) fn find_column_in_outer_scopes(&self, column: &str) -> Option<String> {
+    /// The identifier that declares the source of `column` in the nearest outer scope that
+    /// has it unambiguously, with its quoting.
+    pub(crate) fn find_column_in_outer_scopes(&self, column: &str) -> Option<Identifier> {
         let mut shadowed = HashSet::new();
         shadowed.extend(
             self.scope
@@ -111,7 +113,7 @@ impl<'a> Resolver<'a> {
             if resolver.is_ambiguous(column) {
                 return None;
             }
-            if let Some(table) = resolver.get_table(column) {
+            if let Some(table) = resolver.get_table_identifier(column) {
                 return Some(table);
             }
         }
@@ -148,9 +150,11 @@ impl<'a> Resolver<'a> {
         None
     }
 
-    /// Get the table for a column, returning an Identifier
+    /// Get the table for a column, returning the Identifier that declares it, with its
+    /// quoting, so that a qualifier written from it resolves to that table.
     pub fn get_table_identifier(&mut self, column_name: &str) -> Option<Identifier> {
-        self.get_table(column_name).map(Identifier::new)
+        let table = self.get_table(column_name)?;
+        Some(crate::scope::source_identifier(self.scope, &table))
     }
 
     /// Check if a table exists in the schema (not necessarily in the current scope).

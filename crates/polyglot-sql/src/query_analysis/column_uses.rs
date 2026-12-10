@@ -6,7 +6,7 @@ use crate::ast_children::{for_each_child, ChildPathSegment};
 use crate::expressions::{Column, Identifier, Literal};
 use crate::lineage::ScopedLineage;
 use crate::resolver::Resolver;
-use crate::scope::{scope_query, selected_reference_scope};
+use crate::scope::{scope_query, selected_reference_scope, source_identifier};
 
 pub(super) fn collect(
     original: &Scope,
@@ -899,6 +899,7 @@ impl<'schema> Collector<'schema> {
                         };
                         column.span = key.span;
                         column.name.span = key.span;
+                        column.table = Some(source_identifier(&frame.selected, source));
                         let mut uses = self.column(
                             &column,
                             ColumnUseContext::Join,

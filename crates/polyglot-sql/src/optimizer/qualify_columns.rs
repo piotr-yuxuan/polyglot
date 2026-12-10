@@ -13,8 +13,8 @@ use crate::expressions::{
 use crate::resolver::{Resolver, ResolverError};
 use crate::schema::{normalize_name, Schema};
 use crate::scope::{
-    build_scope_for_dialect, selected_reference_scope, traverse_scope, Scope, SourceInfo,
-    SourceKind,
+    build_scope_for_dialect, selected_reference_scope, source_identifier, traverse_scope, Scope,
+    SourceInfo, SourceKind,
 };
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -498,10 +498,10 @@ fn is_semi_or_anti_join_kind(kind: JoinKind) -> bool {
 }
 
 /// Create a COALESCE expression over qualified columns from the given tables.
-fn make_coalesce(column_name: &str, tables: &[String]) -> Expression {
+fn make_coalesce(scope: &Scope, column_name: &str, tables: &[String]) -> Expression {
     let args: Vec<Expression> = tables
         .iter()
-        .map(|t| Expression::qualified_column(t.as_str(), column_name))
+        .map(|t| create_qualified_column(column_name, Some(source_identifier(scope, t))))
         .collect();
     Expression::Coalesce(Box::new(VarArgFunc {
         expressions: args,
@@ -518,10 +518,10 @@ struct UsingColumn {
 }
 
 impl UsingColumn {
-    fn value(&self, name: &str) -> Expression {
+    fn value(&self, scope: &Scope, name: &str) -> Expression {
         match self.value_sources.as_slice() {
-            [table] => Expression::qualified_column(table.as_str(), name),
-            tables => make_coalesce(name, tables),
+            [table] => create_qualified_column(name, Some(source_identifier(scope, table))),
+            tables => make_coalesce(scope, name, tables),
         }
     }
 }
@@ -532,7 +532,7 @@ impl UsingColumn {
 /// Retain all participants separately for duplicate suppression in SELECT *.
 fn expand_using(
     select: &mut Select,
-    _scope: &Scope,
+    scope: &Scope,
     resolver: &mut Resolver,
 ) -> QualifyColumnsResult<HashMap<String, UsingColumn>> {
     // columns: normalized column name → first source that owns it
@@ -693,17 +693,18 @@ fn expand_using(
             // Build LHS of the equality
             let lhs = match column_tables.get(&normalized_identifier) {
                 Some(merged) if !merged.has_full_join && using_identifiers.len() == 1 => {
-                    Expression::qualified_column(
-                        merged.value_sources[0].as_str(),
-                        identifier.as_str(),
+                    create_qualified_column(
+                        identifier,
+                        Some(source_identifier(scope, &merged.value_sources[0])),
                     )
                 }
-                Some(merged) => merged.value(identifier),
-                None => Expression::qualified_column(table.as_str(), identifier.as_str()),
+                Some(merged) => merged.value(scope, identifier),
+                None => create_qualified_column(identifier, Some(source_identifier(scope, &table))),
             };
 
             // Build RHS: qualified column from join table
-            let rhs = Expression::qualified_column(join_table.as_str(), identifier.as_str());
+            let rhs =
+                create_qualified_column(identifier, Some(source_identifier(scope, &join_table)));
 
             conditions.push(Expression::Eq(Box::new(BinaryOp::new(lhs, rhs))));
 
@@ -756,7 +757,7 @@ fn expand_using(
                         new_expressions.push(expr.clone());
                         continue;
                     };
-                    let coalesce = tables.value(&col.name.name);
+                    let coalesce = tables.value(scope, &col.name.name);
                     // Wrap in alias to preserve column name in projections
                     new_expressions.push(Expression::Alias(Box::new(Alias {
                         this: coalesce,
@@ -774,6 +775,7 @@ fn expand_using(
                     rewrite_using_columns_in_expression(
                         &mut rewritten,
                         &column_tables,
+                        scope,
                         resolver.dialect,
                     );
                     new_expressions.push(rewritten);
@@ -787,6 +789,7 @@ fn expand_using(
             rewrite_using_columns_in_expression(
                 &mut where_clause.this,
                 &column_tables,
+                scope,
                 resolver.dialect,
             );
         }
@@ -794,13 +797,18 @@ fn expand_using(
         // Rewrite GROUP BY
         if let Some(group_by) = &mut select.group_by {
             for expr in &mut group_by.expressions {
-                rewrite_using_columns_in_expression(expr, &column_tables, resolver.dialect);
+                rewrite_using_columns_in_expression(expr, &column_tables, scope, resolver.dialect);
             }
         }
 
         // Rewrite HAVING
         if let Some(having) = &mut select.having {
-            rewrite_using_columns_in_expression(&mut having.this, &column_tables, resolver.dialect);
+            rewrite_using_columns_in_expression(
+                &mut having.this,
+                &column_tables,
+                scope,
+                resolver.dialect,
+            );
         }
 
         // Rewrite QUALIFY
@@ -808,6 +816,7 @@ fn expand_using(
             rewrite_using_columns_in_expression(
                 &mut qualify.this,
                 &column_tables,
+                scope,
                 resolver.dialect,
             );
         }
@@ -818,6 +827,7 @@ fn expand_using(
                 rewrite_using_columns_in_expression(
                     &mut ordered.this,
                     &column_tables,
+                    scope,
                     resolver.dialect,
                 );
             }
@@ -831,13 +841,14 @@ fn expand_using(
 fn rewrite_using_columns_in_expression(
     expr: &mut Expression,
     column_tables: &HashMap<String, UsingColumn>,
+    scope: &Scope,
     dialect: Option<DialectType>,
 ) {
     let transformed: crate::Result<_> = transform_in_scope(expr.clone(), |node| match node {
         Expression::Column(col) if col.table.is_none() => {
             let normalized = normalize_column_name(&col.name.name, dialect);
             if let Some(tables) = column_tables.get(&normalized) {
-                Ok(tables.value(&col.name.name))
+                Ok(tables.value(scope, &col.name.name))
             } else {
                 Ok(Expression::Column(col))
             }
@@ -924,7 +935,7 @@ pub(crate) fn normalize_dotted_columns_in_expression(
 
         let root_column = Expression::boxed_column(Column {
             name: root.clone(),
-            table: Some(Identifier::new(source_name)),
+            table: Some(source_identifier(scope, &source_name)),
             join_mark: column.join_mark,
             trailing_comments: column.trailing_comments.clone(),
             span: column.span,
@@ -1055,7 +1066,7 @@ fn expand_group_by(select: &mut Select, _dialect: Option<DialectType>) -> Qualif
 /// deduplicated across sources.
 fn expand_stars(
     select: &mut Select,
-    _scope: &Scope,
+    scope: &Scope,
     resolver: &mut Resolver,
     column_tables: &HashMap<String, UsingColumn>,
 ) -> QualifyColumnsResult<()> {
@@ -1084,7 +1095,10 @@ fn expand_stars(
                         for col_name in &columns {
                             new_selections.extend(star.expand_column(
                                 col_name,
-                                create_qualified_column(col_name, Some(table_name)),
+                                create_qualified_column(
+                                    col_name,
+                                    Some(source_identifier(scope, table_name)),
+                                ),
                                 resolver.dialect,
                             ));
                         }
@@ -1108,7 +1122,7 @@ fn expand_stars(
                                     if tables.participants.contains(source_name) {
                                         // Emit COALESCE and mark as coalesced
                                         coalesced_columns.insert(normalized);
-                                        let coalesce = tables.value(col_name);
+                                        let coalesce = tables.value(scope, col_name);
                                         if let Some(expanded) =
                                             star.expand_column(col_name, coalesce, resolver.dialect)
                                         {
@@ -1125,7 +1139,10 @@ fn expand_stars(
                                 }
                                 new_selections.extend(star.expand_column(
                                     col_name,
-                                    create_qualified_column(col_name, Some(source_name)),
+                                    create_qualified_column(
+                                        col_name,
+                                        Some(source_identifier(scope, source_name)),
+                                    ),
                                     resolver.dialect,
                                 ));
                             }
@@ -1145,8 +1162,10 @@ fn expand_stars(
                             return Ok(());
                         }
                         for col_name in &columns {
-                            new_selections
-                                .push(create_qualified_column(col_name, Some(table_name)));
+                            new_selections.push(create_qualified_column(
+                                col_name,
+                                Some(source_identifier(scope, table_name)),
+                            ));
                         }
                     }
                 }
@@ -1280,13 +1299,13 @@ fn qualify_single_column(
         }
         return Err(QualifyColumnsError::AmbiguousColumn(col.name.name.clone()));
     }
-    if let Some(table_name) = resolver.get_table(&col.name.name) {
-        col.table = Some(Identifier::new(table_name));
+    if let Some(table) = resolver.get_table_identifier(&col.name.name) {
+        col.table = Some(table);
         return Ok(());
     }
 
     if let Some(outer_table) = resolver.find_column_in_outer_scopes(&col.name.name) {
-        col.table = Some(Identifier::new(outer_table));
+        col.table = Some(outer_table);
         return Ok(());
     }
 
@@ -3038,11 +3057,11 @@ fn is_star_column(col: &Column) -> bool {
     col.name.name == "*"
 }
 
-/// Create a qualified column expression
-fn create_qualified_column(name: &str, table: Option<&str>) -> Expression {
+/// Create a column expression qualified by `table`, an identifier with its quoting
+fn create_qualified_column(name: &str, table: Option<Identifier>) -> Expression {
     Expression::boxed_column(Column {
         name: Identifier::new(name),
-        table: table.map(Identifier::new),
+        table,
         join_mark: false,
         trailing_comments: vec![],
         span: None,
@@ -3213,7 +3232,7 @@ mod tests {
 
     #[test]
     fn test_create_qualified_column() {
-        let expr = create_qualified_column("id", Some("users"));
+        let expr = create_qualified_column("id", Some(Identifier::new("users")));
         let sql = gen(&expr);
         assert!(sql.contains("users"));
         assert!(sql.contains("id"));
@@ -4675,6 +4694,93 @@ mod tests {
             assert!(
                 words.contains("FROM"),
                 "All dialects should have FROM as reserved"
+            );
+        }
+    }
+
+    /// A qualifier that qualification writes from a source's name takes the quoting of the
+    /// identifier that declares the source, so that it resolves to it under the dialect's
+    /// case rules: Snowflake folds an unquoted name to upper case and PostgreSQL to lower
+    /// case, while a quoted one keeps its case, so that `x` names neither `"x"` nor `"X"`.
+    #[test]
+    fn test_written_qualifiers_keep_their_sources_quoting() {
+        use crate::traversal::ExpressionWalk;
+        let int = || DataType::Int {
+            length: None,
+            integer_spelling: false,
+        };
+        let qualifiers = |dialect: DialectType, sql: &str| -> Vec<(String, bool)> {
+            let mut schema = MappingSchema::with_dialect(dialect);
+            for (table, columns) in [
+                ("\"Orders\"", &["id", "items"][..]),
+                ("s", &["k", "a", "b"][..]),
+                ("u", &["k", "x"][..]),
+            ] {
+                let columns: Vec<_> = columns.iter().map(|c| (c.to_string(), int())).collect();
+                schema
+                    .add_table(table, &columns, None)
+                    .expect("schema setup");
+            }
+            let expr = crate::dialects::Dialect::get(dialect)
+                .parse(sql)
+                .expect("parse")
+                .remove(0);
+            let options = QualifyColumnsOptions::new().with_dialect(dialect);
+            let result = qualify_columns(expr, &schema, &options).expect("qualify");
+            let tables = result.dfs().filter_map(|node| match node {
+                Expression::Column(column) => column.table.clone(),
+                _ => None,
+            });
+            tables.map(|table| (table.name, table.quoted)).collect()
+        };
+        let (snowflake, postgresql) = (DialectType::Snowflake, DialectType::PostgreSQL);
+        for (dialect, sql, source, quoted) in [
+            // An unqualified column.
+            (snowflake, "SELECT id FROM \"Orders\"", "Orders", true),
+            (snowflake, "SELECT a FROM s AS \"x\"", "x", true),
+            (postgresql, "SELECT a FROM s AS \"X\"", "X", true),
+            (snowflake, "SELECT a FROM s AS x", "x", false),
+            // An unqualified column of an outer scope.
+            (
+                snowflake,
+                "SELECT a, (SELECT b + MAX(x) FROM u) AS m FROM s AS \"x\"",
+                "x",
+                true,
+            ),
+            // The root of a dotted column.
+            (snowflake, "SELECT items.a FROM \"Orders\"", "Orders", true),
+            // A star, bare or qualified.
+            (snowflake, "SELECT * FROM s AS \"x\"", "x", true),
+            (snowflake, "SELECT \"x\".* FROM s AS \"x\"", "x", true),
+            // The keys of USING, merged or not.
+            (
+                snowflake,
+                "SELECT k, a, x FROM s AS \"x\" JOIN u USING (k)",
+                "x",
+                true,
+            ),
+            (
+                snowflake,
+                "SELECT k FROM s AS \"x\" FULL JOIN u USING (k)",
+                "x",
+                true,
+            ),
+            (
+                postgresql,
+                "SELECT * FROM s AS \"X\" JOIN u USING (k)",
+                "X",
+                true,
+            ),
+        ] {
+            let found = qualifiers(dialect, sql);
+            let of_source: Vec<_> = found.iter().filter(|(name, _)| name == source).collect();
+            assert!(
+                !of_source.is_empty(),
+                "{sql}: no qualifier {source} in {found:?}"
+            );
+            assert!(
+                of_source.iter().all(|(_, is_quoted)| *is_quoted == quoted),
+                "{sql}: {found:?}"
             );
         }
     }

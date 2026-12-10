@@ -1389,6 +1389,45 @@ fn analyze_query_column_uses_cover_using_and_natural_joins() {
     );
 }
 
+/// A key of USING or NATURAL resolves on each side, a side named by a quoted identifier whose
+/// case the dialect's folding would change included: Snowflake folds an unquoted name to upper
+/// case and PostgreSQL to lower case, while a quoted one keeps its case.
+#[test]
+fn analyze_query_column_uses_of_a_join_resolve_a_quoted_side() {
+    let schema: ValidationSchema = serde_json::from_value(json!({"tables": [
+        {"name": "s", "columns": [{"name": "k", "type": "INT"}, {"name": "a", "type": "INT"}]},
+        {"name": "u", "columns": [{"name": "k", "type": "INT"}, {"name": "x", "type": "INT"}]},
+    ]}))
+    .unwrap();
+    for (dialect, alias) in [
+        (DialectType::Snowflake, "\"x\""),
+        (DialectType::PostgreSQL, "\"X\""),
+    ] {
+        for join in ["JOIN u USING (k)", "NATURAL JOIN u"] {
+            let sql = format!("SELECT a, x FROM s AS {alias} {join}");
+            let options = AnalyzeQueryOptions {
+                dialect,
+                schema: Some(schema.clone()),
+                ..Default::default()
+            };
+            let analysis = analyze_query(&sql, options).unwrap();
+            let fact = analysis
+                .column_uses
+                .iter()
+                .find(|fact| fact.context == polyglot_sql::ColumnUseContext::Join)
+                .unwrap();
+            assert_eq!(fact.references.len(), 2, "{sql}: {fact:?}");
+            assert!(
+                fact.references.iter().all(|use_| {
+                    use_.reference.confidence == ReferenceConfidence::Resolved
+                        && use_.reference.source_kind == SourceKind::Table
+                }),
+                "{sql}: {fact:?}"
+            );
+        }
+    }
+}
+
 #[test]
 fn analyze_query_column_uses_identify_nested_filter_branches_and_set_order() {
     use polyglot_sql::ColumnUseContext;

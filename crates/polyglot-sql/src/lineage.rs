@@ -468,7 +468,7 @@ fn lineage_from_column_ref(
     dialect: Option<DialectType>,
     trim_selects: bool,
 ) -> Result<LineageNode> {
-    let scope = build_scope(sql);
+    let scope = crate::scope::build_scope_for_dialect(sql, &HashMap::new(), dialect);
     #[cfg(feature = "generate")]
     let uses = crate::query_analysis::lineage_column_uses(
         &lineage_normalized_expression(_original),

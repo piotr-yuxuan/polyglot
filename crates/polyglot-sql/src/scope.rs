@@ -768,7 +768,7 @@ pub(crate) fn build_scope_with_ctes(
     build_scope_for_dialect(expression, ctes, None)
 }
 
-pub(crate) fn build_scope_for_dialect(
+pub fn build_scope_for_dialect(
     expression: &Expression,
     ctes: &HashMap<String, SourceInfo>,
     dialect: Option<crate::DialectType>,
